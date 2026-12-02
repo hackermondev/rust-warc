@@ -29,7 +29,7 @@
 //! ```
 
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 
 // trim a string in place (no (re)allocations)
 fn rtrim(s: &mut String) {
@@ -55,6 +55,7 @@ pub struct CaseString {
 }
 
 use std::fmt;
+use std::ops::Range;
 impl fmt::Display for CaseString {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.inner)
@@ -134,10 +135,12 @@ pub struct WarcRecord {
     pub header: HashMap<CaseString, String>,
     /// Record content block
     pub content: Vec<u8>,
+    /// Byte range of content in input stream
+    pub content_range: Range<usize>,
 }
 
 impl WarcRecord {
-    pub fn parse(mut read: impl BufRead) -> Result<Self, WarcError> {
+    pub fn parse<R: BufRead>(read: &mut ByteCounter<R>) -> Result<Self, WarcError> {
         let mut version = String::new();
 
         if let Err(io) = read.read_line(&mut version) {
@@ -214,6 +217,8 @@ impl WarcRecord {
         }
 
         let content_len = content_len.unwrap();
+        let content_range = read.offset..(read.offset + content_len);
+
         let mut content = vec![0; content_len];
         if let Err(io) = read.read_exact(&mut content) {
             return Err(WarcError::IO(io));
@@ -233,6 +238,7 @@ impl WarcRecord {
             version,
             header,
             content,
+            content_range,
         };
 
         Ok(record)
@@ -279,7 +285,7 @@ pub enum WarcError {
 /// assert_eq!(warc.count(), 2);
 /// ```
 pub struct WarcReader<R> {
-    read: R,
+    read: ByteCounter<R>,
     valid_state: bool,
 }
 
@@ -287,7 +293,7 @@ impl<R: BufRead> WarcReader<R> {
     /// Create a new WarcReader from a [BufRead] input
     pub fn new(read: R) -> Self {
         Self {
-            read,
+            read: ByteCounter::new(read),
             valid_state: true,
         }
     }
@@ -309,6 +315,37 @@ impl<R: BufRead> Iterator for WarcReader<R> {
                 Some(Err(e))
             }
         }
+    }
+}
+
+/// Wrapper struct for reader stream that tracks the number of bytes that have been consumed from the stream
+pub struct ByteCounter<R> {
+    inner: R,
+    offset: usize,
+}
+
+impl<R> ByteCounter<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, offset: 0 }
+    }
+}
+
+impl<R: Read> Read for ByteCounter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let bytes_read = self.inner.read(buf)?;
+        self.offset += bytes_read;
+        Ok(bytes_read)
+    }
+}
+
+impl<R: BufRead> BufRead for ByteCounter<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.offset += amount;
+        self.inner.consume(amount);
     }
 }
 
@@ -342,7 +379,7 @@ mod tests {
             item.header.get(&"WARC-Type".into()),
             Some(&"request".into())
         );
-
+        assert_eq!(item.content_range, 1107..1408);
         let item = warc.next();
         assert!(item.is_some());
         let item = item.unwrap();
